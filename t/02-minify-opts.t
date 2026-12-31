@@ -71,4 +71,16 @@ unlike($kw, qr/grep \{/, 'space before grep{} removed') or diag "got: $kw";
 my $hi = minify('my %h; my $v = $h{ key };', { strip_whitespace => 1 });
 ok(defined($hi), 'hash index returns defined');
 like($hi, qr/\{key\}/, 'bareword hash key spacing tightened safely') or diag "got: $hi";
+
+# qw() interior whitespace collapsed
+is(minify("my \@a = qw(\n  foo\n  bar   baz\n);"), 'my@a=qw(foo bar baz);', 'qw() interior whitespace collapsed');
+
+# trailing commas stripped in lists and constructors
+is(minify('my @a = (1, 2,); my $r = [3, 4,]; my $h = {a => 1,};'), 'my@a=(1,2);my$r=[3,4];my$h={a=>1};', 'trailing commas stripped');
+
+# autoquoted hash keys and => LHS, q/qq shortening, m// -> //
+is(minify("my %h = ('foo' => 1, \"bar\" => 2); my \$v = \$h{'foo'};"), 'my%h=(foo=>1,bar=>2);my$v=$h{foo};', 'autoquoted hash keys and => LHS');
+is(minify('my $s = q(hello); my $t = qq(world);'), q{my$s='hello';my$t="world";}, 'q() and qq() shortened');
+is(minify('my $x = $s =~ m/foo/;'), 'my$x=$s=~/foo/;', 'm// shortened to // after =~');
+
 done_testing;

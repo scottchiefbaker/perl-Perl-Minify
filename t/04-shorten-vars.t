@@ -58,5 +58,11 @@ my $r9 = minify('for my $item (1..3) { print $item; }', { shorten_vars => 1 });
 ok(defined($r9), 'for my default opts returns defined') or diag "got: " . ($r9 // 'undef');
 ok($r9 =~ /my\$c/ && $r9 =~ /print\$c/, 'for-my rename with default strip') or diag "got: $r9";
 
+# 9. Frequency-ordered naming: hot variable declared after 26 cold ones gets a 1-letter name
+my $cold = join(' ', map { "my \$cold_$_ = $_;" } 1 .. 27);
+my $hot_code = "$cold my \$hot_var = 0; \$hot_var++; \$hot_var++; \$hot_var++;";
+my $r10 = minify($hot_code, { shorten_vars => 1 });
+ok(defined($r10), 'frequency-ordered shorten_vars returns defined');
+like($r10, qr/my(\$[a-z])=0;\1\+\+;\1\+\+;\1\+\+/, 'hot variable gets 1-letter name even after 27 declarations');
 
 done_testing;

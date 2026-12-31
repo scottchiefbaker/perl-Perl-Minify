@@ -92,6 +92,7 @@ sub minify {
     _strip_comments($doc)   if $opts->{strip_comments};
     _strip_pod($doc)        if $opts->{strip_pod};
     _strip_whitespace($doc) if $opts->{strip_whitespace};
+    _shrink_syntax($doc)    if $opts->{strip_whitespace};
     _strip_semicolons($doc) if $opts->{strip_semicolons};
 
     _optimize_constant_folding($doc) if $opts->{optimize};
@@ -148,6 +149,7 @@ sub minify_sub {
     _strip_comments($new_doc)   if $opts->{strip_comments};
     _strip_pod($new_doc)        if $opts->{strip_pod};
     _strip_whitespace($new_doc) if $opts->{strip_whitespace};
+    _shrink_syntax($new_doc)    if $opts->{strip_whitespace};
     _strip_semicolons($new_doc) if $opts->{strip_semicolons};
 
     _optimize_constant_folding($new_doc) if $opts->{optimize};
@@ -358,6 +360,31 @@ sub _strip_whitespace {
         # Default: delete unnecessary whitespace.
         $ws->delete;
     }
+
+    # Collapse interior whitespace in qw(...) lists.
+    my $qws = _find($doc, 'PPI::Token::QuoteLike::Words');
+    for my $qw (@$qws) {
+        my $c = $qw->content;
+        if ($c =~ /^qw\s*(\S)(.*)(\S)\z/s) {
+            my ($open, $body, $close) = ($1, $2, $3);
+            $body =~ s/^\s+|\s+\z//g;
+            $body =~ s/\s+/ /g;
+            $qw->{content} = "qw$open$body$close";
+        }
+    }
+
+    # Strip trailing commas in (...), [...], {...}.
+    for my $struct (@{ _find($doc, 'PPI::Structure::List') },
+                    @{ _find($doc, 'PPI::Structure::Constructor') }) {
+        my @sig = $struct->schildren;
+        my $stmt = $sig[-1];
+        next unless $stmt && $stmt->isa('PPI::Statement');
+        my @st_sig = $stmt->schildren;
+        my $last = $st_sig[-1];
+        if ($last && $last->isa('PPI::Token::Operator') && $last->content eq ',') {
+            $last->delete;
+        }
+    }
 }
 
 # A semicolon is optional before a closing block delimiter when the statement
@@ -384,9 +411,80 @@ sub _strip_semicolons {
         next unless $last;
         next if $last->isa('PPI::Token::Word')
              || $last->isa('PPI::Token::Operator')
-             || $last->isa('PPI::Token::Comment');
+             || $last->isa('PPI::Token::Comment')
+             || $last->isa('PPI::Token::Label');
 
         $semi->delete;
+    }
+}
+
+sub _shrink_syntax {
+    my ($doc) = @_;
+
+    # 1. Autoquote hash subscript keys {'foo'} -> {foo} and => LHS 'foo'=> -> foo=>.
+    for my $tok (@{ _find($doc, 'PPI::Token::Quote::Single') },
+                 @{ _find($doc, 'PPI::Token::Quote::Double') }) {
+        my $raw = $tok->string;
+        next unless defined $raw && $raw =~ /^-?[A-Za-z_]\w*\z/;
+        if ($tok->isa('PPI::Token::Quote::Double')) {
+            # Avoid anything that might have escapes/interpolation in raw body.
+            next if $tok->content =~ /[\\\$\@]/;
+        }
+
+        my $next = $tok->snext_sibling;
+        my $prev = $tok->sprevious_sibling;
+
+        # 'foo' => ...  ->  foo=>...
+        if ($next && $next->isa('PPI::Token::Operator') && $next->content eq '=>') {
+            # Guard against running into a preceding word token.
+            if (!$prev || $prev->content !~ /\w\z/) {
+                $tok->{content} = $raw;
+                next;
+            }
+        }
+
+        # $h{'foo'} -> $h{foo} (only inside a hash Subscript with a single key)
+        if ($raw =~ /^[A-Za-z_]\w*\z/ && !$prev && !$next) {
+            my $stmt = $tok->parent;
+            my $struct = $stmt ? $stmt->parent : undef;
+            if ($struct && $struct->isa('PPI::Structure::Subscript')
+                && ($struct->start && $struct->start->content eq '{')) {
+                $tok->{content} = $raw;
+                next;
+            }
+        }
+    }
+
+    # 2. q(str) -> 'str' and qq(str) -> "str" when shorter and safe.
+    for my $tok (@{ _find($doc, 'PPI::Token::Quote::Literal') }) {
+        my $str = $tok->string;
+        next unless defined $str;
+        next if $str =~ /['\\]/;
+        my $prev = $tok->previous_sibling;
+        next if $prev && $prev->isa('PPI::Token::Word');
+        my $cand = "'$str'";
+        $tok->{content} = $cand if length($cand) < length($tok->content);
+    }
+    for my $tok (@{ _find($doc, 'PPI::Token::Quote::Interpolate') }) {
+        my $str = $tok->string;
+        next unless defined $str;
+        next if $str =~ /["\\]/;
+        my $cand = qq{"$str"};
+        $tok->{content} = $cand if length($cand) < length($tok->content);
+    }
+
+    # 3. m/pat/ -> /pat/ when preceded by an unambiguous non-division token.
+    for my $tok (@{ _find($doc, 'PPI::Token::Regexp::Match') }) {
+        my $c = $tok->content;
+        next unless $c =~ /^m(\/.*)\z/s;
+        my $rest = $1;
+        my $prev = $tok->sprevious_sibling;
+        if (!$prev
+            || ($prev->isa('PPI::Token::Operator') && $prev->content =~ /^(?:=|~|=~|!~|,|\?|:|&&|\|\||\/\/|!|not|and|or)$/)
+            || ($prev->isa('PPI::Token::Structure') && $prev->content =~ /^[\(\[\{;]$/)
+            || ($prev->isa('PPI::Token::Word') && $prev->content =~ /^(?:if|unless|while|until|grep|map|return)$/)) {
+            $tok->{content} = $rest;
+        }
     }
 }
 
@@ -421,7 +519,14 @@ sub _is_close_bracket {
 
 sub _shorten_vars {
     my ($doc) = @_;
-    my %map;
+    my (@decls, %order);
+
+    my $record = sub {
+        my ($name) = @_;
+        return if exists $order{$name};
+        $order{$name} = scalar @decls;
+        push @decls, $name;
+    };
 
     # Pass 1a: explicit my/our/state declarations.
     # NOTE: PPI occasionally misclassifies "open(my $fh, "<", $_[0])" as a
@@ -436,9 +541,7 @@ sub _shorten_vars {
         my @sig = grep { !$_->isa('PPI::Token::Whitespace') } $stmt->children;
         next unless @sig && $sig[0]->isa('PPI::Token::Word')
                     && $sig[0]->content =~ /^(my|our|state)$/;
-        for my $name (_extract_decl_names($stmt)) {
-            $map{$name} //= _next_short_name(\%map, $name);
-        }
+        $record->($_) for _extract_decl_names($stmt);
     }
 
     # Pass 1b: inline my/our/state inside compound statements (for my $x ...).
@@ -461,36 +564,54 @@ sub _shorten_vars {
             next unless $n->isa('PPI::Token::Symbol');
             my $name = $n->content;
             next unless $name =~ /^[\$\@\%]/;
-            $map{$name} //= _next_short_name(\%map, $name);
+            $record->($name);
         }
     }
 
-    return \%map unless %map;
+    return {} unless @decls;
 
-    # Pass 2: rename symbol references in PPI-parseable locations
-    # (skipping symbols in non-interpolating strings or other unsafe contexts).
+    # Pass 2: count symbol references so hot variables get 1-letter names.
     my $symbols = _find($doc, 'PPI::Token::Symbol');
+    my %freq;
+    my @renameable;
     for my $sym (@$symbols) {
         next if $sym->isa('PPI::Token::Magic');
         next if _symbol_in_unsafe_context($sym);
 
         my $var = $sym->content;
-        if (exists $map{$var}) {
-            $sym->{content} = $map{$var};
-            next;
-        }
-
-        # Cross-sigil fallback (e.g. %hash -> $hash{...}).
-        my $base = $var;
-        $base =~ s/^[\$\@\%]//;
-        for my $sigil (qw/$ @ %/) {
-            my $alt = $sigil . $base;
-            if (exists $map{$alt}) {
-                my $short = $map{$alt};
-                $short =~ s/^[\$\@\%]//;
-                $sym->{content} = substr($var, 0, 1) . $short;
-                last;
+        my $target;
+        if (exists $order{$var}) {
+            $target = $var;
+        } else {
+            my $base = $var;
+            $base =~ s/^[\$\@\%]//;
+            for my $sigil (qw/$ @ %/) {
+                my $alt = $sigil . $base;
+                if (exists $order{$alt}) {
+                    $target = $alt;
+                    last;
+                }
             }
+        }
+        next unless defined $target;
+        $freq{$target}++;
+        push @renameable, [ $sym, $var, $target ];
+    }
+
+    my %map;
+    for my $name (sort { ($freq{$b} // 0) <=> ($freq{$a} // 0) || $order{$a} <=> $order{$b} } @decls) {
+        $map{$name} = _next_short_name(\%map, $name);
+    }
+
+    # Pass 3: rename symbol references in PPI-parseable locations.
+    for my $entry (@renameable) {
+        my ($sym, $var, $target) = @$entry;
+        if ($var eq $target) {
+            $sym->{content} = $map{$target};
+        } else {
+            my $short = $map{$target};
+            $short =~ s/^[\$\@\%]//;
+            $sym->{content} = substr($var, 0, 1) . $short;
         }
     }
 
@@ -677,14 +798,59 @@ sub _optimize_constant_folding {
     # rather than inserting new tokens.
     my $statements = _find($doc, 'PPI::Statement');
 
-    for my $stmt (@$statements) {
+    for my $stmt (reverse @$statements) {
         my $folded = 1;
         while ($folded) {
             $folded = 0;
 
+            # Unwrap parenthesized single-number expressions like (5) when safe,
+            # so (2 + 3) * 4 can continue folding to 20.
+            if (ref($stmt) eq 'PPI::Statement' || $stmt->isa('PPI::Statement::Variable') || $stmt->isa('PPI::Statement::Expression')) {
+                for my $child ($stmt->schildren) {
+                    next unless $child->isa('PPI::Structure::List');
+                    my $prev = $child->sprevious_sibling;
+                    next if $prev && !($prev->isa('PPI::Token::Operator') && $prev->content ne '->');
+                    my @l_sig = $child->schildren;
+                    next unless @l_sig == 1 && $l_sig[0]->isa('PPI::Statement');
+                    my @e_sig = $l_sig[0]->schildren;
+                    next unless @e_sig == 1 && $e_sig[0]->isa('PPI::Token::Number');
+                    my $num = PPI::Token::Number->new($e_sig[0]->content);
+                    $child->insert_before($num);
+                    $child->delete;
+                    $folded = 1;
+                    last;
+                }
+                next if $folded;
+            }
+
             my @sig = $stmt->schildren;
 
             for (my $i = 0; $i < $#sig - 1; $i++) {
+                # Fold 'foo'.'bar' -> 'foobar' for single-quoted literals.
+                if ($sig[$i]->isa('PPI::Token::Quote::Single')
+                    && $sig[$i+1]->isa('PPI::Token::Operator') && $sig[$i+1]->content eq '.'
+                    && $sig[$i+2]->isa('PPI::Token::Quote::Single')) {
+                    my $lc = $sig[$i]->content;
+                    my $rc = $sig[$i+2]->content;
+                    if ($lc =~ /^'(.*)'\z/s) {
+                        my $lb = $1;
+                        if ($rc =~ /^'(.*)'\z/s) {
+                            my $rb = $1;
+                            my $after_t = $sig[$i+2]->snext_sibling;
+                            my $after = $after_t && $after_t->isa('PPI::Token::Operator') ? $after_t->content : '';
+                            my $before_t = $sig[$i]->sprevious_sibling;
+                            my $before = $before_t && $before_t->isa('PPI::Token::Operator') ? $before_t->content : '';
+                            if ($before ne 'x' && $after ne 'x') {
+                                $sig[$i]->{content} = "'$lb$rb'";
+                                $sig[$i+1]->delete;
+                                $sig[$i+2]->delete;
+                                $folded = 1;
+                                last;
+                            }
+                        }
+                    }
+                }
+
                 next unless $sig[$i]->isa('PPI::Token::Number');
                 next unless $sig[$i+1]->isa('PPI::Token::Operator');
                 next unless $sig[$i+2]->isa('PPI::Token::Number');
@@ -728,6 +894,15 @@ sub _optimize_constant_folding {
                 $folded = 1;
                 last;
             }
+        }
+    }
+
+    # Shorten integer literals with >= 4 trailing zeros (e.g. 10000 -> 1e4).
+    for my $num (@{ _find($doc, 'PPI::Token::Number') }) {
+        my $c = $num->content;
+        if ($c =~ /^([1-9]\d*?)(0{4,})\z/) {
+            my $cand = $1 . 'e' . length($2);
+            $num->{content} = $cand if length($cand) < length($c);
         }
     }
 }

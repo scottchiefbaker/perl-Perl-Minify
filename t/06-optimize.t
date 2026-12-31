@@ -34,4 +34,9 @@ like($r, qr/print\$x\+\$y/, 'non-constant expression untouched') or diag "got: $
 $r = minify('sub f { return 1; my $dead = 2; }', { optimize => 1 });
 like($r, qr/my\$dead=2/, 'statements after return are preserved') or diag "got: $r";
 
+# Parenthesized constant folding, string concat, and scientific notation
+is(minify('my $x = (2 + 3) * 4;', { optimize => 1 }), 'my$x=20;', 'optimize: parenthesized (2+3)*4 folds to 20');
+is(minify("my \$s = 'foo' . 'bar';", { optimize => 1 }), "my\$s='foobar';", 'optimize: single-quoted concat folds');
+is(minify('my $n = 10000;', { optimize => 1 }), 'my$n=1e4;', 'optimize: 10000 shortened to 1e4');
+
 done_testing;
